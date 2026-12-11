@@ -795,6 +795,99 @@ class BaseMapTest:
     def test_map_eq_3(self):
         self.assertNotEqual(self.Map(), 1)
 
+    def test_map_eq_derived_versions(self):
+        # Versions sharing most of their HAMT structure must compare by
+        # value, in both directions and with either operator.
+        base = self.Map({i: i for i in range(2000)})
+
+        same = base.set(10, 'a')
+        self.assertEqual(same, same)
+        self.assertEqual(same, base.set(10, 'a'))
+        self.assertEqual(base.set(10, 'a'), same)
+
+        other = base.set(10, 'b')
+        self.assertFalse(same == other)
+        self.assertFalse(other == same)
+        self.assertTrue(same != other)
+        self.assertTrue(other != same)
+
+        # Derived from base with one differing value, exactly like the
+        # original base.
+        self.assertEqual(base, base.set(1, 1))
+        self.assertNotEqual(base, base.set(1, 2))
+        self.assertNotEqual(base, base.delete(1))
+
+    def test_map_eq_derived_chain(self):
+        base = self.Map({i: i for i in range(500)})
+        v = base
+        for i in range(0, 500, 50):
+            v = v.set(i, 'x')
+        self.assertNotEqual(base, v)
+        self.assertEqual(v, base.set(0, 'x').set(50, 'x').set(100, 'x')
+                         .set(150, 'x').set(200, 'x').set(250, 'x')
+                         .set(300, 'x').set(350, 'x').set(400, 'x')
+                         .set(450, 'x'))
+
+    def test_map_eq_shared_values(self):
+        # Equal values that are the same object short-circuit; equal but
+        # distinct values fall through to __eq__.
+        A = HashKey(100, 'A')
+        B = HashKey(101, 'B')
+        g = HashKey(100, 'A')
+        h = HashKey(101, 'B')
+
+        marker = object()
+        h1 = self.Map([(A, marker), (B, marker)])
+        h2 = self.Map([(g, marker), (h, marker)])
+        self.assertEqual(h1, h2)
+        self.assertFalse(h1 != h2)
+
+        h3 = self.Map([(g, [1]), (h, [1])])
+        h4 = self.Map([(A, [1]), (B, [1])])
+        self.assertEqual(h3, h4)
+
+    def test_map_eq_collisions(self):
+        # Keys with identical hashes live in Collision nodes, whose entry
+        # order depends on the insertion history.
+        keys = [HashKey(100, name) for name in 'ABCDE']
+        vals = list(range(len(keys)))
+
+        h1 = self.Map()
+        for k, v in zip(keys, vals):
+            h1 = h1.set(k, v)
+
+        h2 = self.Map()
+        for k, v in zip(reversed(keys), reversed(vals)):
+            h2 = h2.set(k, v)
+
+        self.assertEqual(h1, h2)
+
+        h3 = h2.set(keys[2], 'changed')
+        self.assertNotEqual(h1, h3)
+
+    def test_map_eq_bitmap_array_boundary(self):
+        # A node with exactly 16 children can be a Bitmap or an Array
+        # node depending on how the mapping was built.  Both represent
+        # the same key set.
+        h1 = self.Map({i: i for i in range(17)})
+        h2 = h1.delete(16)
+        h3 = self.Map({i: i for i in range(16)})
+        self.assertEqual(h2, h3)
+        self.assertEqual(h3, h2)
+        self.assertFalse(h2 != h3)
+
+    def test_map_mut_eq_derived(self):
+        base = self.Map({i: i for i in range(1000)})
+        m1 = base.mutate()
+        m2 = base.mutate()
+        try:
+            self.assertEqual(m1, m2)
+            m2[0] = 'x'
+            self.assertNotEqual(m1, m2)
+        finally:
+            m1.finish()
+            m2.finish()
+
     def test_map_gc_1(self):
         A = HashKey(100, 'A')
 

@@ -2520,6 +2520,270 @@ map_find(BaseMapObject *o, PyObject *key, PyObject **val)
     return map_node_find(o->b_root, 0, key_hash, key, val);
 }
 
+/* Result of a structural (node-by-node) equality check. */
+typedef enum {
+    EQ_EQUAL,
+    EQ_NOTEQUAL,
+    EQ_ERROR
+} map_node_eq_t;
+
+static map_node_eq_t
+map_node_eq_collision(MapNode_Collision *v, MapNode_Collision *w)
+{
+    /* Compare two Collision nodes as unordered sets of key/value pairs.
+
+       All keys in a Collision node share the same (32-bit) hash, so the
+       entries cannot be ordered by their hashes; the order also depends
+       on the insertion history.  Collision nodes are small in practice,
+       so an O(k^2) matching is fine.
+    */
+    Py_ssize_t i, j;
+    Py_ssize_t size = Py_SIZE(v);
+
+    if (v->c_hash != w->c_hash || size != Py_SIZE(w)) {
+        return EQ_NOTEQUAL;
+    }
+
+    for (i = 0; i < size; i += 2) {
+        int found = 0;
+
+        for (j = 0; j < size; j += 2) {
+            int cmp = PyObject_RichCompareBool(
+                v->c_array[i], w->c_array[j], Py_EQ);
+            if (cmp < 0) {
+                return EQ_ERROR;
+            }
+            if (cmp == 0) {
+                continue;
+            }
+
+            cmp = PyObject_RichCompareBool(
+                v->c_array[i + 1], w->c_array[j + 1], Py_EQ);
+            if (cmp < 0) {
+                return EQ_ERROR;
+            }
+            if (cmp == 0) {
+                return EQ_NOTEQUAL;
+            }
+
+            found = 1;
+            break;
+        }
+
+        if (!found) {
+            return EQ_NOTEQUAL;
+        }
+    }
+
+    return EQ_EQUAL;
+}
+
+/* Canonicalize a node slot entry.
+
+   A single key can be represented either inline in a Bitmap node or as
+   a one-entry Bitmap child node (Array nodes never inline children).
+   Unwrap the latter so both representations compare as plain leaves.
+*/
+static void
+map_node_slot_unwrap(PyObject **key, PyObject **val)
+{
+    if (*key == NULL && IS_BITMAP_NODE(*val)) {
+        MapNode_Bitmap *node = (MapNode_Bitmap *)(*val);
+        if (Py_SIZE(node) == 2 && node->b_array[0] != NULL) {
+            *key = node->b_array[0];
+            *val = node->b_array[1];
+        }
+    }
+}
+
+/* Fetch the entry stored under the 5-bit hash chunk `chunk` of a node.
+
+   Returns 0 if the chunk is unoccupied.  Otherwise stores the leaf key
+   in `*key` and either the value (`*key != NULL`) or the child subtree
+   (`*key == NULL`) in `*val`.  Both Bitmap and Array nodes are treated
+   uniformly, so the representations can be compared across the
+   Bitmap/Array conversion boundary.
+*/
+static int
+map_node_slot(MapNode *node, uint32_t chunk,
+              PyObject **key, PyObject **val)
+{
+    if (IS_BITMAP_NODE(node)) {
+        MapNode_Bitmap *n = (MapNode_Bitmap *)node;
+        uint32_t bit = (uint32_t)1 << chunk;
+
+        if ((n->b_bitmap & bit) == 0) {
+            return 0;
+        }
+
+        uint32_t idx = map_bitindex(n->b_bitmap, bit);
+        *key = n->b_array[2 * idx];
+        *val = n->b_array[2 * idx + 1];
+        map_node_slot_unwrap(key, val);
+        return 1;
+    }
+    else {
+        assert(IS_ARRAY_NODE(node));
+        MapNode_Array *n = (MapNode_Array *)node;
+
+        if (n->a_array[chunk] == NULL) {
+            return 0;
+        }
+
+        /* Array nodes never store leaves directly; their children are
+           always subtrees. */
+        *key = NULL;
+        *val = (PyObject *)n->a_array[chunk];
+        map_node_slot_unwrap(key, val);
+        return 1;
+    }
+}
+
+static map_node_eq_t
+map_node_eq_structural(MapNode *v, MapNode *w)
+{
+    /* Compare two HAMT nodes positionally.
+
+       HAMT nodes are keyed by 5-bit chunks of the key hashes, so a slot
+       at a given position in a node always corresponds to the same hash
+       prefix.  Consequently, when two nodes have the same shape, their
+       slots can be compared pairwise, which makes it possible to skip
+       entire subtrees shared between two Map versions: a single pointer
+       comparison replaces an O(N) re-lookup of every key.
+
+       Keys and values are still compared with PyObject_RichCompareBool
+       (which short-circuits on identical objects), exactly like the
+       generic algorithm; only the traversal is different.
+    */
+
+    if (v == w) {
+        return EQ_EQUAL;
+    }
+
+    if (IS_COLLISION_NODE(v) || IS_COLLISION_NODE(w)) {
+        if (!IS_COLLISION_NODE(v) || !IS_COLLISION_NODE(w)) {
+            /* A collision node is only created when two or more keys
+               have the very same 32-bit hash; no other node layout can
+               hold such a set of keys. */
+            return EQ_NOTEQUAL;
+        }
+        return map_node_eq_collision(
+            (MapNode_Collision *)v, (MapNode_Collision *)w);
+    }
+
+    if (IS_BITMAP_NODE(v) && IS_BITMAP_NODE(w)) {
+        MapNode_Bitmap *vb = (MapNode_Bitmap *)v;
+        MapNode_Bitmap *wb = (MapNode_Bitmap *)w;
+        Py_ssize_t i, size = Py_SIZE(vb);
+
+        /* A Bitmap node's shape is fully determined by the set of hash
+           chunks it stores.  Two equal keys have equal hashes, so
+           different bitmaps imply different key sets. */
+        if (vb->b_bitmap != wb->b_bitmap || size != Py_SIZE(wb)) {
+            return EQ_NOTEQUAL;
+        }
+
+        for (i = 0; i < size; i += 2) {
+            PyObject *v_key = vb->b_array[i];
+            PyObject *w_key = wb->b_array[i];
+            PyObject *v_val = vb->b_array[i + 1];
+            PyObject *w_val = wb->b_array[i + 1];
+
+            if (v_key == NULL) {
+                if (w_key != NULL) {
+                    /* Same hash chunk: a subtree (>= 2 keys) on one
+                       side, a single key on the other. */
+                    return EQ_NOTEQUAL;
+                }
+                map_node_eq_t res = map_node_eq_structural(
+                    (MapNode *)v_val, (MapNode *)w_val);
+                if (res != EQ_EQUAL) {
+                    return res;
+                }
+                continue;
+            }
+
+            if (w_key == NULL) {
+                return EQ_NOTEQUAL;
+            }
+
+            if (v_key != w_key) {
+                int cmp = PyObject_RichCompareBool(v_key, w_key, Py_EQ);
+                if (cmp < 0) {
+                    return EQ_ERROR;
+                }
+                if (cmp == 0) {
+                    return EQ_NOTEQUAL;
+                }
+            }
+
+            if (v_val != w_val) {
+                int cmp = PyObject_RichCompareBool(v_val, w_val, Py_EQ);
+                if (cmp < 0) {
+                    return EQ_ERROR;
+                }
+                if (cmp == 0) {
+                    return EQ_NOTEQUAL;
+                }
+            }
+        }
+
+        return EQ_EQUAL;
+    }
+
+    /* At least one node is an Array node.  Walk the 32 hash chunks in
+       order and compare the entries, which also covers the Bitmap vs
+       Array representation boundary (both can hold exactly 16 chunks). */
+    uint32_t chunk;
+    for (chunk = 0; chunk < HAMT_ARRAY_NODE_SIZE; chunk++) {
+        PyObject *v_key, *v_val, *w_key, *w_val;
+        int v_has = map_node_slot(v, chunk, &v_key, &v_val);
+        int w_has = map_node_slot(w, chunk, &w_key, &w_val);
+
+        if (v_has != w_has) {
+            return EQ_NOTEQUAL;
+        }
+        if (!v_has) {
+            continue;
+        }
+
+        if ((v_key == NULL) != (w_key == NULL)) {
+            return EQ_NOTEQUAL;
+        }
+
+        if (v_key == NULL) {
+            map_node_eq_t res = map_node_eq_structural(
+                (MapNode *)v_val, (MapNode *)w_val);
+            if (res != EQ_EQUAL) {
+                return res;
+            }
+            continue;
+        }
+
+        if (v_key != w_key) {
+            int cmp = PyObject_RichCompareBool(v_key, w_key, Py_EQ);
+            if (cmp < 0) {
+                return EQ_ERROR;
+            }
+            if (cmp == 0) {
+                return EQ_NOTEQUAL;
+            }
+        }
+
+        if (v_val != w_val) {
+            int cmp = PyObject_RichCompareBool(v_val, w_val, Py_EQ);
+            if (cmp < 0) {
+                return EQ_ERROR;
+            }
+            if (cmp == 0) {
+                return EQ_NOTEQUAL;
+            }
+        }
+    }
+
+    return EQ_EQUAL;
+}
+
 static int
 map_eq(BaseMapObject *v, BaseMapObject *w)
 {
@@ -2531,40 +2795,20 @@ map_eq(BaseMapObject *v, BaseMapObject *w)
         return 0;
     }
 
-    MapIteratorState iter;
-    map_iter_t iter_res;
-    map_find_t find_res;
-    PyObject *v_key;
-    PyObject *v_val;
-    PyObject *w_val;
-
-    map_iterator_init(&iter, v->b_root);
-
-    do {
-        iter_res = map_iterator_next(&iter, &v_key, &v_val);
-        if (iter_res == I_ITEM) {
-            find_res = map_find(w, v_key, &w_val);
-            switch (find_res) {
-                case F_ERROR:
-                    return -1;
-
-                case F_NOT_FOUND:
-                    return 0;
-
-                case F_FOUND: {
-                    int cmp = PyObject_RichCompareBool(v_val, w_val, Py_EQ);
-                    if (cmp < 0) {
-                        return -1;
-                    }
-                    if (cmp == 0) {
-                        return 0;
-                    }
-                }
-            }
-        }
-    } while (iter_res != I_END);
-
-    return 1;
+    /* Compare the HAMT trees structurally, skipping subtrees that are
+       shared between the two mappings.  Keys and values are compared
+       with the same Python equality protocol (and identity shortcut) as
+       the generic algorithm would use. */
+    switch (map_node_eq_structural(v->b_root, w->b_root)) {
+        case EQ_EQUAL:
+            return 1;
+        case EQ_NOTEQUAL:
+            return 0;
+        case EQ_ERROR:
+            return -1;
+        default:
+            abort();
+    }
 }
 
 static Py_ssize_t
